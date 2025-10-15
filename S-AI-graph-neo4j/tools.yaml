@@ -1,0 +1,281 @@
+sources:
+    my-neo4j-source:
+        kind: neo4j
+        uri: neo4j+ssc://acee5b47.databases.neo4j.io
+        user: neo4j
+        password: tqpiqXSH-dtew88hfzABiX_AI-ZqtFNO6q0iVzT_hx4
+        database: "neo4j"
+
+tools:
+  update_inventory_status:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MERGE (u:User {name: $user_name})
+      MERGE (item:InventoryItem {name: $item_name})
+      MERGE (u)-[r:HAS_ITEM]->(item)
+      SET r.quantity = COALESCE(r.quantity, 0) + $quantity, r.last_updated = datetime()
+      RETURN u.name AS user_name, item.name AS item_name, r.quantity AS quantity, r.last_updated AS last_updated
+    description: |
+      Updates or increments the quantity of an inventory item for the user.
+      If the item or relationship doesn't exist, it creates them.
+
+      Output format:
+      {
+        "user_name": "Alice",
+        "item_name": "Milk",
+        "quantity": 3,
+        "last_updated": "2025-07-26T12:34:56Z"
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user
+      - name: item_name
+        type: string
+        description: Name of the inventory item to update
+      - name: quantity
+        type: string
+        description: Quantity to add (or set if new)
+
+  calculate_user_share:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      UNWIND $users AS user_name
+      MERGE (u:User {name: user_name})
+      WITH collect(u) AS users_list
+      UNWIND users_list AS u
+      WITH users_list, u, size(users_list) AS total_users
+      WITH u, toFloat(1)/total_users AS share
+      RETURN u.name AS user, share
+    description: |
+      Calculates equal share for each user in the list for a shared bill.
+
+      Output format:
+      {
+        { "user": "Alice", "share": 0.4 },
+        { "user": "Bob", "share": 0.6 }
+      }
+    parameters:
+      - name: users
+        type: string
+        description: List of user names sharing the bill
+
+  calculate_user_owes:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MATCH (payer:User)-[:PAID]->(bill:Bill)-[s:SHARED_WITH]->(user:User)
+      WHERE payer.name <> user.name AND user.name = $user_name
+      WITH user.name AS Owes, payer.name AS To, s.share * bill.total AS amount
+      RETURN Owes, To, ROUND(SUM(amount), 2) AS Amount
+      ORDER BY Amount DESC
+    description: |
+      Returns the total amount that the user owes to others based on shared bills.
+
+      Output format:
+      {
+        { "Owes": "Alice", "To": "Bob", "Amount": 750.0 },
+        { "Owes": "Alice", "To": "Charlie", "Amount": 120.0 }
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user for whom the owes calculation is done
+
+  calculate_others_owe_user:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MATCH (payer:User)-[:PAID]->(bill:Bill)-[s:SHARED_WITH]->(user:User)
+      WHERE payer.name <> user.name AND payer.name = $user_name
+      WITH payer.name AS User, user.name AS Owes, s.share * bill.total AS amount
+      RETURN User, Owes, ROUND(SUM(amount), 2) AS Amount
+      ORDER BY Amount DESC
+    description: |
+      Returns the total amount others owe to the user based on shared bills.
+
+      Output format:
+      {
+        { "User": "Charlie", "Owes": "Alice", "Amount": 1200.0 },
+        { "User": "Charlie", "Owes": "Bob", "Amount": 300.0 }
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user for whom the owed amount calculation is done
+
+  spending_insights:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MATCH (u:User {name: $user_name})-[:PAID]->(b:Bill)
+      WHERE ($start_date IS NULL OR b.date >= date($start_date)) 
+        AND ($end_date IS NULL OR b.date <= date($end_date))
+        AND b.category IN ['travel', 'recipe', 'spending']
+      RETURN u.name AS User, b.category AS Category, COUNT(b) AS Bills, ROUND(SUM(b.total), 2) AS TotalSpent
+      ORDER BY TotalSpent DESC
+    description: |
+      Provides spending insights for the user segmented by categories: travel, recipe, and spending.
+      Optionally filtered by a date range.
+
+      Output format:
+      {
+        { "User": "Alice", "Category": "travel", "Bills": 3, "TotalSpent": 2450.0 },
+        { "User": "Alice", "Category": "recipe", "Bills": 2, "TotalSpent": 900.0 }
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user
+      - name: start_date
+        type: string
+        description: Optional start date filter (YYYY-MM-DD)
+        required: false
+      - name: end_date
+        type: string
+        description: Optional end date filter (YYYY-MM-DD)
+        required: false
+
+  generate_user_report:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MATCH (u:User {name: $user_name})
+      OPTIONAL MATCH (u)-[:PAID]-(:Bill) AS paid_bills
+      OPTIONAL MATCH (u)-[:HAS_ITEM]-(inv:InventoryItem)
+      OPTIONAL MATCH (u)-[:OWES]-(debt:Debt)
+      OPTIONAL MATCH (creditor:User)-[:OWES]-(u)
+      WITH 
+        u,
+        [b IN collect(DISTINCT paid_bills) WHERE 
+          ($start_date IS NULL OR b.date >= date($start_date)) AND 
+          ($end_date IS NULL OR b.date <= date($end_date))
+        | {category: b.category, total: b.total}] AS spending_summary,
+        collect(DISTINCT {item: inv.name, quantity: inv.quantity}) AS inventory,
+        collect(DISTINCT {to: debt.to, amount: debt.amount}) AS owes,
+        collect(DISTINCT {from: creditor.name, amount: creditor.owes.amount}) AS owed_by
+      RETURN 
+        u.name AS user_name,
+        spending_summary,
+        owes,
+        owed_by,
+        inventory
+    description: |
+
+      Output format:
+      {
+        "user_name": "Alice",
+        "spending_summary": [
+          { "Category": "travel", "TotalSpent": 2450.0 },
+          { "Category": "recipe", "TotalSpent": 980.0 }
+        ],
+        "owes_to": [
+          { "To": "Bob", "Amount": 200.0 }
+        ],
+        "owed_by": [
+          { "Owes": "Charlie", "Amount": 300.0 }
+        ],
+        "net_balance": 100.0,
+        "sample_splits": [
+          { "user": "Alice", "share": 0.25 },
+          { "user": "Bob", "share": 0.25 }
+        ],
+        "inventory_status": [
+          { "item": "Milk", "quantity": 2 },
+          { "item": "Rice", "quantity": 5 }
+        ]
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user
+      - name: start_date
+        type: string
+        description: Optional start date filter (YYYY-MM-DD)
+        required: false
+      - name: end_date
+        type: string
+        description: Optional end date filter (YYYY-MM-DD)
+        required: false
+
+  fetch_user_bills:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MATCH (u:User {name: $user_name})-[:PAID]->(b:Bill)
+      WHERE ($start_date IS NULL OR b.date >= date($start_date))
+        AND ($end_date IS NULL OR b.date <= date($end_date))
+      RETURN b.description AS Description, b.category AS Category, b.total AS Total, b.date AS Date
+      ORDER BY b.date DESC
+    description: |
+      Retrieves all bills paid by the user within an optional time frame such as weekly, monthly, or yearly.
+
+      Output format:
+      {
+        {
+          "Description": "Taxi fare",
+          "Category": "travel",
+          "Total": 45.0,
+          "Date": "2025-07-15"
+        }
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user
+      - name: start_date
+        type: string
+        description: Optional start date filter (YYYY-MM-DD)
+        required: false
+      - name: end_date
+        type: string
+        description:  Optional end date filter (YYYY-MM-DD)
+        required: false
+
+  generate_recipe_suggestions:
+    kind: neo4j-cypher
+    source: my-neo4j-source
+    statement: |
+      MATCH (u:User {name: $user_name})-[:HAS_ITEM]->(inv:InventoryItem)
+      WHERE inv.quantity > 0
+      WITH collect(inv.name) AS items
+      MATCH (r:Recipe)
+      WHERE ALL(ingredient IN r.ingredients WHERE ingredient IN items)
+      RETURN r.name AS Recipe, r.ingredients AS Ingredients
+    description: |
+      Suggests recipes that the user can prepare based on their current inventory items.
+
+      Output format:
+      {
+        {
+          "Recipe": "Pasta Primavera",
+          "Ingredients": ["Pasta", "Tomatoes", "Bell Peppers"]
+        }
+      }
+    parameters:
+      - name: user_name
+        type: string
+        description: Name of the user
+
+toolsets:
+  inventory_management:
+    - update_inventory_status
+
+  split_calculation:
+    - calculate_user_share
+
+  debt_tracking:
+    - calculate_user_owes
+    - calculate_others_owe_user
+
+  analytics_and_insights:
+    - spending_insights
+    - generate_recipe_suggestions
+
+  reporting:
+    - generate_user_report
+
+  billing:
+    - fetch_user_bills
